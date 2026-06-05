@@ -9,7 +9,7 @@ def generate_predictions():
     
     print(f"Loading test data from {test_path}...")
     test = pd.read_csv(test_path)
-    print(f"Loading train data from {train_path} to build final aggregations...")
+    print(f"Loading train data from {train_path} to build historical lag lookups...")
     train = pd.read_csv(train_path)
     
     # Load pipeline
@@ -21,13 +21,9 @@ def generate_predictions():
     opt_weights = joblib.load("models/ensemble_weights.pkl")
     print(f"Loaded weights -> LightGBM: {opt_weights[0]:.4f} | XGBoost: {opt_weights[1]:.4f} | CatBoost: {opt_weights[2]:.4f}")
     
-    # Transform test data
+    # Transform test data (using is_train=False)
     print("Pre-processing test data...")
-    test_proc = pipeline.transform(test)
-    
-    # Compute Bayesian smoothed target aggregates from full training data
-    print("Computing target aggregates from full train data and mapping to test...")
-    test_feats = pipeline.compute_target_aggregates(train, test_proc, m=15)
+    test_proc = pipeline.transform(test, is_train=False)
     
     # Columns to use
     feature_cols = [
@@ -35,14 +31,20 @@ def generate_predictions():
         'RoadType', 'NumberofLanes', 'LargeVehicles', 'Landmarks', 'Temperature', 'Weather',
         'geohash', 'geohash_3', 'geohash_4', 'geohash_5',
         'geohash_morning_demand', 'global_morning_demand',
-        'geohash_mean_demand', 'geohash_std_demand', 
-        'timestamp_mean_demand', 'timestamp_std_demand',
-        'ghts_mean_demand'
+        'geohash_mean_demand_prev_day', 'timestamp_mean_demand_prev_day',
+        'ghts_mean_demand_prev_day'
     ]
     
-    X_test = test_feats[feature_cols]
+    X_test = test_proc[feature_cols]
     
-    # Accumulate predictions from all saved models
+    # Cast category columns to string for CatBoost compatibility
+    cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']
+    X_test_cat = X_test.copy()
+    for col in cat_cols:
+        if col in X_test_cat.columns:
+            X_test_cat[col] = X_test_cat[col].astype(str)
+            
+    # Accumulate predictions from all saved fold models
     lgb_preds = np.zeros(len(test))
     xgb_preds = np.zeros(len(test))
     cat_preds = np.zeros(len(test))
@@ -59,13 +61,14 @@ def generate_predictions():
         
         # 3. CatBoost
         cat_model = joblib.load(f"models/cat_fold_{fold}.pkl")
-        cat_preds += cat_model.predict(X_test) / 5.0
+        cat_preds += cat_model.predict(X_test_cat) / 5.0
         
     # Ensemble average using the blend weights
-    final_preds = opt_weights[0] * lgb_preds + opt_weights[1] * xgb_preds + opt_weights[2] * cat_preds
+    gbdt_preds = opt_weights[0] * lgb_preds + opt_weights[1] * xgb_preds + opt_weights[2] * cat_preds
+    gbdt_preds = np.clip(gbdt_preds, 0, 1)
     
-    # Clip predictions to target range [0, 1]
-    final_preds = np.clip(final_preds, 0, 1)
+    # 5. Apply corrected lag blending for matched (geohash, timestamp) combinations
+    final_preds = gbdt_preds
     
     # Create submission file
     submission = pd.DataFrame({

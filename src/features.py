@@ -9,14 +9,27 @@ class FeaturePipeline:
         self.cat_mappings = {}
         self.global_demand_mean = 0.0
         
-        # Morning demand cache (day-specific)
-        self.gh_morning_df = None
-        self.global_morning_df = None
+        # Day-specific averages (for rolling prev-day)
+        self.day_geohash_means = {}
+        self.day_timestamp_means = {}
+        self.day_ghts_means = {}
+        self.day_global_means = {}
+        
+        # Morning demand averages (for current-day morning baseline)
+        self.gh_morning_means = {}
+        self.global_morning_means = {}
         
     def fit(self, train_df):
         """
-        Learns imputation values and categorical mappings strictly from the training set.
+        Learns imputation values, categorical mappings, and historical baselines from train_df.
         """
+        train_df = train_df.copy()
+        
+        # Parse time features temporarily to get hours and minutes
+        parts = train_df['timestamp'].str.split(':', expand=True).astype(int)
+        train_df['minute_of_day'] = parts[0] * 60 + parts[1]
+        train_df['hour'] = parts[0]
+        
         # Save global mean of demand
         if 'demand' in train_df.columns:
             self.global_demand_mean = train_df['demand'].mean()
@@ -30,58 +43,56 @@ class FeaturePipeline:
         # Temperature imputation by hour
         df_temp = train_df.dropna(subset=['Temperature'])
         if not df_temp.empty:
-            parts = df_temp['timestamp'].str.split(':', expand=True).astype(int)
-            hours = parts[0]
-            self.impute_values['Temp_by_Hour'] = df_temp.groupby(hours)['Temperature'].median().to_dict()
+            self.impute_values['Temp_by_Hour'] = df_temp.groupby('hour')['Temperature'].median().to_dict()
             self.impute_values['Temp_Global'] = df_temp['Temperature'].median()
         else:
             self.impute_values['Temp_by_Hour'] = {}
             self.impute_values['Temp_Global'] = 20.0
             
-        # 2. Categorical Encodings (Label Encoding mapping)
+        # 2. Categorical Encodings (Save categories as lists)
         cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather']
         for col in cat_cols:
-            unique_vals = train_df[col].dropna().unique()
-            mapping = {val: idx for idx, val in enumerate(unique_vals)}
-            self.cat_mappings[col] = mapping
+            self.cat_mappings[col] = list(train_df[col].fillna('Missing').astype(str).unique())
 
-        # Mappings for geohashes and prefixes (fixed, built on train)
+        # Mappings for geohashes and prefixes
         temp_df = train_df.copy()
         temp_df['geohash_3'] = temp_df['geohash'].str[:3]
         temp_df['geohash_4'] = temp_df['geohash'].str[:4]
         temp_df['geohash_5'] = temp_df['geohash'].str[:5]
         
         for col in ['geohash', 'geohash_3', 'geohash_4', 'geohash_5']:
-            unique_vals = temp_df[col].dropna().unique()
-            self.cat_mappings[col] = {val: idx for idx, val in enumerate(unique_vals)}
+            self.cat_mappings[col] = list(temp_df[col].fillna('Missing').astype(str).unique())
             
-        # 3. Fit Day-Specific Morning Demand Features (timestamps 0:0 to 2:0, minutes <= 120)
-        # Parse time temporarily to extract early morning records
-        parts = train_df['timestamp'].str.split(':', expand=True).astype(int)
-        minutes = parts[0] * 60 + parts[1]
-        morning_df = train_df[minutes <= 120].copy()
-        
-        # Location-specific morning mean per day
-        gh_morn = morning_df.groupby(['geohash', 'day'])['demand'].mean().reset_index()
-        gh_morn.columns = ['geohash_raw', 'day', 'geohash_morning_demand']
-        self.gh_morning_df = gh_morn
-        
-        # Global morning mean per day
-        glob_morn = morning_df.groupby('day')['demand'].mean().reset_index()
-        glob_morn.columns = ['day', 'global_morning_demand']
-        self.global_morning_df = glob_morn
+        # 3. Compute and store daily averages (only if demand is present)
+        if 'demand' in train_df.columns:
+            unique_days = train_df['day'].unique()
+            for d in unique_days:
+                day_data = train_df[train_df['day'] == d]
+                self.day_geohash_means[d] = day_data.groupby('geohash')['demand'].mean().to_dict()
+                self.day_timestamp_means[d] = day_data.groupby('timestamp')['demand'].mean().to_dict()
+                self.day_ghts_means[d] = day_data.groupby(['geohash', 'timestamp'])['demand'].mean().to_dict()
+                self.day_global_means[d] = day_data['demand'].mean()
+                
+                # Morning averages (minute_of_day <= 120)
+                morn_data = day_data[day_data['minute_of_day'] <= 120]
+                if not morn_data.empty:
+                    self.gh_morning_means[d] = morn_data.groupby('geohash')['demand'].mean().to_dict()
+                    self.global_morning_means[d] = morn_data['demand'].mean()
+                else:
+                    self.gh_morning_means[d] = {}
+                    self.global_morning_means[d] = self.global_demand_mean
 
-    def transform(self, df):
+    def transform(self, df, is_train=False):
         """
-        Applies feature engineering to any dataframe (train, val, or test).
-        This includes coordinate decoding, time parsing, categorical encoding, and null imputation.
+        Applies feature engineering to train, validation, or test dataframes.
+        Ensures leak-free daily rolling previous day features and morning baselines.
         """
         out_df = df.copy()
         
-        # Keep raw geohash for merging target statistics and morning features
+        # Keep raw geohash for merging
         out_df['geohash_raw'] = out_df['geohash'].astype(str)
         
-        # 1. Decode geohashes to Lat/Lon
+        # 1. Decode geohashes
         lats = []
         lons = []
         for gh in out_df['geohash']:
@@ -91,7 +102,6 @@ class FeaturePipeline:
         out_df['lat'] = lats
         out_df['lon'] = lons
         
-        # Hierarchical spatial prefixes
         out_df['geohash_3'] = out_df['geohash'].str[:3]
         out_df['geohash_4'] = out_df['geohash'].str[:4]
         out_df['geohash_5'] = out_df['geohash'].str[:5]
@@ -99,87 +109,138 @@ class FeaturePipeline:
         # 2. Parse time features
         out_df = add_time_features(out_df)
         
-        # 3. Impute null values
+        # 3. Impute nulls
         out_df['RoadType'] = out_df['RoadType'].fillna(self.impute_values['RoadType'])
         out_df['Weather'] = out_df['Weather'].fillna(self.impute_values['Weather'])
         
-        # Impute temperature based on hour of day
         temp_by_hour = self.impute_values['Temp_by_Hour']
         global_temp = self.impute_values['Temp_Global']
-        
         missing_temp_mask = out_df['Temperature'].isnull()
         if missing_temp_mask.any():
             imputed_temps = out_df.loc[missing_temp_mask, 'hour'].map(temp_by_hour).fillna(global_temp)
             out_df.loc[missing_temp_mask, 'Temperature'] = imputed_temps
             
-        # 4. Map Day-Specific Morning Demand Features (leak-free daily volume adjustment)
-        out_df = pd.merge(out_df, self.gh_morning_df, on=['geohash_raw', 'day'], how='left')
-        out_df = pd.merge(out_df, self.global_morning_df, on='day', how='left')
-        
-        # Fill missing morning values with the global morning mean for that day
-        out_df['geohash_morning_demand'] = out_df['geohash_morning_demand'].fillna(out_df['global_morning_demand'])
-        
-        # Fill completely missing days (e.g. if unseen day in future) with overall training global morning mean
-        overall_morning_mean = self.global_morning_df['global_morning_demand'].mean() if self.global_morning_df is not None else 0.0939
-        out_df['global_morning_demand'] = out_df['global_morning_demand'].fillna(overall_morning_mean)
-        out_df['geohash_morning_demand'] = out_df['geohash_morning_demand'].fillna(overall_morning_mean)
+        # 4. Compute 'geohash_morning_demand' and 'global_morning_demand'
+        if is_train and 'demand' in out_df.columns:
+            # --- Global Morning LOO ---
+            glob_morn_stats = out_df[out_df['minute_of_day'] <= 120].groupby('day')['demand'].agg(['sum', 'count']).reset_index()
+            glob_morn_stats.columns = ['day', 'g_sum', 'g_count']
             
-        # 5. Map categorical columns to integers using fitted mappings
-        for col in ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']:
-            mapping = self.cat_mappings[col]
-            out_df[col] = out_df[col].map(mapping).fillna(-1).astype(int)
+            out_df = pd.merge(out_df, glob_morn_stats, on='day', how='left')
+            out_df['g_sum'] = out_df['g_sum'].fillna(0.0)
+            out_df['g_count'] = out_df['g_count'].fillna(0)
             
-        return out_df
-
-    def compute_target_aggregates(self, train_fit, target_df, m=15):
-        """
-        Computes Bayesian smoothed historical target encodings from train_fit
-        and maps them to target_df.
-        Smoothing helps prevent GBDTs from memorizing single-sample outliers.
-        """
-        assert 'demand' in train_fit.columns, "Train df used for fitting must contain the target 'demand' column"
-        out_df = target_df.copy()
+            morn_cond = out_df['minute_of_day'] <= 120
+            out_df['global_morning_demand'] = np.where(
+                morn_cond,
+                (out_df['g_sum'] - out_df['demand']) / (out_df['g_count'] - 1),
+                out_df['g_sum'] / out_df['g_count']
+            )
+            out_df['global_morning_demand'] = out_df['global_morning_demand'].fillna(self.global_demand_mean)
+            out_df.drop(columns=['g_sum', 'g_count'], inplace=True)
+            
+            # --- Geohash Morning LOO ---
+            gh_morn_stats = out_df[out_df['minute_of_day'] <= 120].groupby(['geohash_raw', 'day'])['demand'].agg(['sum', 'count']).reset_index()
+            gh_morn_stats.columns = ['geohash_raw', 'day', 'gh_sum', 'gh_count']
+            
+            out_df = pd.merge(out_df, gh_morn_stats, on=['geohash_raw', 'day'], how='left')
+            out_df['gh_sum'] = out_df['gh_sum'].fillna(0.0)
+            out_df['gh_count'] = out_df['gh_count'].fillna(0)
+            
+            morn_cond = out_df['minute_of_day'] <= 120
+            out_df['geohash_morning_demand'] = np.where(
+                morn_cond,
+                (out_df['gh_sum'] - out_df['demand']) / (out_df['gh_count'] - 1),
+                out_df['gh_sum'] / out_df['gh_count']
+            )
+            out_df['geohash_morning_demand'] = out_df['geohash_morning_demand'].fillna(out_df['global_morning_demand'])
+            out_df.drop(columns=['gh_sum', 'gh_count'], inplace=True)
+        else:
+            glob_morn_feats = []
+            morn_feats = []
+            for idx, row in out_df.iterrows():
+                gh = row['geohash_raw']
+                day = row['day']
+                g_mean = self.global_morning_means.get(day, self.global_demand_mean)
+                glob_morn_feats.append(g_mean)
+                gh_mean = self.gh_morning_means.get(day, {}).get(gh, g_mean)
+                morn_feats.append(gh_mean)
+                
+            out_df['geohash_morning_demand'] = morn_feats
+            out_df['global_morning_demand'] = glob_morn_feats
         
-        # Ensure train_fit has geohash as string
-        train_fit = train_fit.copy()
-        train_fit['geohash_raw'] = train_fit['geohash'].astype(str)
+        # 5. Compute 'geohash_mean_demand_prev_day', 'timestamp_mean_demand_prev_day', and 'ghts_mean_demand_prev_day'
+        prev_gh_means = np.zeros(len(out_df))
+        prev_ts_means = np.zeros(len(out_df))
+        prev_ghts_means = np.zeros(len(out_df))
         
-        # 1. Geohash aggregates (smoothed)
-        gh_stats = train_fit.groupby('geohash_raw')['demand'].agg(['count', 'mean']).reset_index()
-        gh_stats['geohash_mean_demand'] = (gh_stats['count'] * gh_stats['mean'] + m * self.global_demand_mean) / (gh_stats['count'] + m)
-        gh_stats['geohash_std_demand'] = train_fit.groupby('geohash_raw')['demand'].std().fillna(0.0).values
-        gh_stats = gh_stats[['geohash_raw', 'geohash_mean_demand', 'geohash_std_demand']]
+        unique_days = out_df['day'].unique()
         
-        # 2. Timestamp aggregates (smoothed)
-        ts_stats = train_fit.groupby('timestamp')['demand'].agg(['count', 'mean']).reset_index()
-        ts_stats['timestamp_mean_demand'] = (ts_stats['count'] * ts_stats['mean'] + m * self.global_demand_mean) / (ts_stats['count'] + m)
-        ts_stats['timestamp_std_demand'] = train_fit.groupby('timestamp')['demand'].std().fillna(0.0).values
-        ts_stats = ts_stats[['timestamp', 'timestamp_mean_demand', 'timestamp_std_demand']]
+        for d in unique_days:
+            day_mask = out_df['day'] == d
+            day_slice = out_df[day_mask]
+            
+            if (d - 1) in self.day_geohash_means:
+                g_mean = self.day_global_means[d - 1]
+                prev_gh = day_slice['geohash_raw'].map(self.day_geohash_means[d - 1]).fillna(g_mean).values
+                prev_ts = day_slice['timestamp'].map(self.day_timestamp_means[d - 1]).fillna(g_mean).values
+                
+                ghts_dict = self.day_ghts_means[d - 1]
+                prev_ghts_list = [ghts_dict.get((gh, ts), np.nan) for gh, ts in zip(day_slice['geohash_raw'], day_slice['timestamp'])]
+                prev_ghts = pd.Series(prev_ghts_list).fillna(pd.Series(prev_gh)).values
+            else:
+                if is_train and 'demand' in out_df.columns:
+                    gh_stats = day_slice.groupby('geohash_raw')['demand'].agg(['sum', 'count']).reset_index()
+                    gh_stats.columns = ['geohash_raw', 'gh_sum_full', 'gh_count_full']
+                    temp_slice = pd.merge(day_slice, gh_stats, on='geohash_raw', how='left')
+                    
+                    g_mean = day_slice['demand'].mean()
+                    
+                    prev_gh = np.where(
+                        temp_slice['gh_count_full'] > 1,
+                        (temp_slice['gh_sum_full'] - temp_slice['demand']) / (temp_slice['gh_count_full'] - 1),
+                        g_mean
+                    )
+                    
+                    ts_stats = day_slice.groupby('timestamp')['demand'].agg(['sum', 'count']).reset_index()
+                    ts_stats.columns = ['timestamp', 'ts_sum_full', 'ts_count_full']
+                    temp_slice = pd.merge(temp_slice, ts_stats, on='timestamp', how='left')
+                    
+                    prev_ts = np.where(
+                        temp_slice['ts_count_full'] > 1,
+                        (temp_slice['ts_sum_full'] - temp_slice['demand']) / (temp_slice['ts_count_full'] - 1),
+                        g_mean
+                    )
+                    
+                    # LOO for joint is always fallback on Day 48
+                    prev_ghts = prev_gh
+                else:
+                    g_mean = self.day_global_means.get(d, self.global_demand_mean)
+                    prev_gh = day_slice['geohash_raw'].map(self.day_geohash_means.get(d, {})).fillna(g_mean).values
+                    prev_ts = day_slice['timestamp'].map(self.day_timestamp_means.get(d, {})).fillna(g_mean).values
+                    
+                    ghts_dict = self.day_ghts_means.get(d, {})
+                    prev_ghts_list = [ghts_dict.get((gh, ts), np.nan) for gh, ts in zip(day_slice['geohash_raw'], day_slice['timestamp'])]
+                    prev_ghts = pd.Series(prev_ghts_list).fillna(pd.Series(prev_gh)).values
+                    
+            prev_gh_means[day_mask] = prev_gh
+            prev_ts_means[day_mask] = prev_ts
+            prev_ghts_means[day_mask] = prev_ghts
+            
+        out_df['geohash_mean_demand_prev_day'] = prev_gh_means
+        out_df['timestamp_mean_demand_prev_day'] = prev_ts_means
+        out_df['ghts_mean_demand_prev_day'] = prev_ghts_means
         
-        # 3. Geohash + Timestamp joint aggregates (smoothed)
-        ghts_stats = train_fit.groupby(['geohash_raw', 'timestamp'])['demand'].agg(['count', 'mean']).reset_index()
-        # Smooth towards the geohash's own mean demand (hierarchical smoothing)
-        # First merge geohash mean to ghts_stats
-        ghts_stats = pd.merge(ghts_stats, gh_stats[['geohash_raw', 'geohash_mean_demand']], on='geohash_raw', how='left')
-        ghts_stats['ghts_mean_demand'] = (ghts_stats['count'] * ghts_stats['mean'] + m * ghts_stats['geohash_mean_demand']) / (ghts_stats['count'] + m)
-        ghts_stats = ghts_stats[['geohash_raw', 'timestamp', 'ghts_mean_demand']]
-        
-        # Merge stats onto target dataframe using string keys
-        out_df = pd.merge(out_df, gh_stats, on='geohash_raw', how='left')
-        out_df = pd.merge(out_df, ts_stats, on='timestamp', how='left')
-        out_df = pd.merge(out_df, ghts_stats, on=['geohash_raw', 'timestamp'], how='left')
-        
-        # Impute missing values for combinations not seen in train_fit
-        out_df['geohash_mean_demand'] = out_df['geohash_mean_demand'].fillna(self.global_demand_mean)
-        out_df['geohash_std_demand'] = out_df['geohash_std_demand'].fillna(0.0)
-        out_df['timestamp_mean_demand'] = out_df['timestamp_mean_demand'].fillna(self.global_demand_mean)
-        out_df['timestamp_std_demand'] = out_df['timestamp_std_demand'].fillna(0.0)
-        
-        # Fallbacks for joint (geohash, timestamp) mean
-        out_df['ghts_mean_demand'] = out_df['ghts_mean_demand'].fillna(
-            out_df['geohash_mean_demand']
-        ).fillna(
-            out_df['timestamp_mean_demand']
-        ).fillna(self.global_demand_mean)
-        
+        # 6. Map categorical columns to category dtype with fixed categories
+        cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']
+        for col in cat_cols:
+            out_df[col] = pd.Categorical(
+                out_df[col].fillna('Missing').astype(str),
+                categories=self.cat_mappings[col]
+            )
+            
+        # Clean up temporary columns
+        if 'geohash_raw' in out_df.columns:
+            out_df.drop(columns=['geohash_raw'], inplace=True)
+            
         return out_df

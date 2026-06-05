@@ -36,8 +36,7 @@ async def lifespan(app: FastAPI):
         # Load weights
         models_db['weights'] = joblib.load("models/ensemble_weights.pkl")
         
-        # Load train data for target aggregations
-        models_db['train_df'] = pd.read_csv("dataset/train.csv")
+
         
         # Load all 15 models (5 folds * 3 architectures)
         lgb_models = []
@@ -95,16 +94,12 @@ def predict_demand(items: List[TrafficItem]):
         # Get elements from cache
         pipeline = models_db['pipeline']
         weights = models_db['weights']
-        train_df = models_db['train_df']
         lgb_models = models_db['lgb_models']
         xgb_models = models_db['xgb_models']
         cat_models = models_db['cat_models']
         
-        # Pre-process using feature pipeline
-        df_proc = pipeline.transform(df)
-        
-        # Compute Bayesian target aggregates mapped from full train set
-        df_feats = pipeline.compute_target_aggregates(train_df, df_proc, m=15)
+        # Pre-process using feature pipeline (is_train=False)
+        df_proc = pipeline.transform(df, is_train=False)
         
         # Feature columns list matching training columns
         feature_cols = [
@@ -112,13 +107,19 @@ def predict_demand(items: List[TrafficItem]):
             'RoadType', 'NumberofLanes', 'LargeVehicles', 'Landmarks', 'Temperature', 'Weather',
             'geohash', 'geohash_3', 'geohash_4', 'geohash_5',
             'geohash_morning_demand', 'global_morning_demand',
-            'geohash_mean_demand', 'geohash_std_demand', 
-            'timestamp_mean_demand', 'timestamp_std_demand',
-            'ghts_mean_demand'
+            'geohash_mean_demand_prev_day', 'timestamp_mean_demand_prev_day',
+            'ghts_mean_demand_prev_day'
         ]
         
-        X_test = df_feats[feature_cols]
+        X_test = df_proc[feature_cols]
         
+        # Cast category columns to string for CatBoost compatibility
+        cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']
+        X_test_cat = X_test.copy()
+        for col in cat_cols:
+            if col in X_test_cat.columns:
+                X_test_cat[col] = X_test_cat[col].astype(str)
+                
         # Aggregate predictions
         lgb_preds = np.zeros(len(df))
         xgb_preds = np.zeros(len(df))
@@ -127,11 +128,13 @@ def predict_demand(items: List[TrafficItem]):
         for fold in range(5):
             lgb_preds += lgb_models[fold].predict(X_test) / 5.0
             xgb_preds += xgb_models[fold].predict(X_test) / 5.0
-            cat_preds += cat_models[fold].predict(X_test) / 5.0
+            cat_preds += cat_models[fold].predict(X_test_cat) / 5.0
             
         # Blend predictions using optimized weights
-        final_preds = weights[0] * lgb_preds + weights[1] * xgb_preds + weights[2] * cat_preds
-        final_preds = np.clip(final_preds, 0, 1)
+        gbdt_preds = weights[0] * lgb_preds + weights[1] * xgb_preds + weights[2] * cat_preds
+        gbdt_preds = np.clip(gbdt_preds, 0, 1)
+        
+        final_preds = gbdt_preds
         
         # Build responses
         response = []
