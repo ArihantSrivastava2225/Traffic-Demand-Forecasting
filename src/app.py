@@ -2,10 +2,13 @@ import os
 import joblib
 import pandas as pd
 import numpy as np
+import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from contextlib import asynccontextmanager
+
+from src.models import TabularDataset, TabularMLP
 
 # Global variables for models and data
 models_db = {}
@@ -27,7 +30,7 @@ class PredictionResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Load feature pipeline, models, and training dataset for aggregations on startup
+    # Load feature pipeline, models, and metadata on startup
     print("Loading models and metadata...")
     try:
         # Load pipeline
@@ -36,20 +39,36 @@ async def lifespan(app: FastAPI):
         # Load weights
         models_db['weights'] = joblib.load("models/ensemble_weights.pkl")
         
-
+        # Load scaler metadata
+        models_db['scaler_metadata'] = joblib.load("models/scaler_metadata.pkl")
         
-        # Load all 15 models (5 folds * 3 architectures)
-        lgb_models = []
+        # Load all 5 folds of LightGBM, XGBoost, CatBoost, and PyTorch MLP models
         xgb_models = []
         cat_models = []
+        mlp_models = []
+        
+        mlp_cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather']
+        pipeline = models_db['pipeline']
+        
+        # Reconstruct embedding sizes config for MLP
+        embedding_sizes = []
+        for col in mlp_cat_cols:
+            num_classes = len(pipeline.cat_mappings[col]) + 2
+            emb_dim = min(32, (num_classes + 1) // 2)
+            embedding_sizes.append((num_classes, emb_dim))
+            
         for fold in range(5):
-            lgb_models.append(joblib.load(f"models/lgb_fold_{fold}.pkl"))
             xgb_models.append(joblib.load(f"models/xgb_fold_{fold}.pkl"))
             cat_models.append(joblib.load(f"models/cat_fold_{fold}.pkl"))
             
-        models_db['lgb_models'] = lgb_models
+            mlp_model = TabularMLP(embedding_sizes, 14, dropout=0.3)  # 14 numeric features
+            mlp_model.load_state_dict(torch.load(f"models/pytorch_fold_{fold}.pt"))
+            mlp_model.eval()
+            mlp_models.append(mlp_model)
+            
         models_db['xgb_models'] = xgb_models
         models_db['cat_models'] = cat_models
+        models_db['mlp_models'] = mlp_models
         
         print("All models loaded successfully!")
     except Exception as e:
@@ -62,7 +81,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Urban Traffic Demand Prediction API",
-    description="FastAPI service for forecasting urban passenger travel demand based on spatial, temporal, infrastructural, and environmental features.",
+    description="FastAPI service for forecasting travel demand based on spatial, temporal, and environmental features.",
     version="1.0.0",
     lifespan=lifespan
 )
@@ -87,54 +106,68 @@ def predict_demand(items: List[TrafficItem]):
         data = [item.dict() for item in items]
         df = pd.DataFrame(data)
         
-        # Add index if not present
         if 'Index' not in df.columns:
             df['Index'] = range(len(df))
             
-        # Get elements from cache
         pipeline = models_db['pipeline']
         weights = models_db['weights']
-        lgb_models = models_db['lgb_models']
+        scaler_metadata = models_db['scaler_metadata']
         xgb_models = models_db['xgb_models']
         cat_models = models_db['cat_models']
+        mlp_models = models_db['mlp_models']
         
-        # Pre-process using feature pipeline (is_train=False)
+        # Pre-process using feature pipeline
         df_proc = pipeline.transform(df, is_train=False)
         
-        # Feature columns list matching training columns
-        feature_cols = [
+        cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']
+        num_cols = [
             'lat', 'lon', 'minute_of_day', 'hour', 'minute', 'sin_hour', 'cos_hour',
-            'RoadType', 'NumberofLanes', 'LargeVehicles', 'Landmarks', 'Temperature', 'Weather',
-            'geohash', 'geohash_3', 'geohash_4', 'geohash_5',
+            'NumberofLanes', 'Temperature',
             'geohash_morning_demand', 'global_morning_demand',
             'geohash_mean_demand_prev_day', 'timestamp_mean_demand_prev_day',
             'ghts_mean_demand_prev_day'
         ]
-        
+        feature_cols = num_cols + cat_cols
         X_test = df_proc[feature_cols]
         
-        # Cast category columns to string for CatBoost compatibility
-        cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather', 'geohash', 'geohash_3', 'geohash_4', 'geohash_5']
-        X_test_cat = X_test.copy()
+        # 1. Scale numeric features for PyTorch MLP
+        means_dict = scaler_metadata['means']
+        stds_dict = scaler_metadata['stds']
+        X_test_num = np.zeros((len(df), len(num_cols)), dtype=np.float32)
+        for i, col in enumerate(num_cols):
+            m = means_dict[col]
+            s = stds_dict[col]
+            X_test_num[:, i] = (X_test[col].values - m) / s
+            
+        # 2. Map categoricals for PyTorch MLP (+1)
+        mlp_cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather']
+        X_test_cat_list = []
+        for col in mlp_cat_cols:
+            codes = X_test[col].cat.codes.values + 1
+            X_test_cat_list.append(codes)
+        X_test_cat = np.stack(X_test_cat_list, axis=1).astype(np.int64)
+        
+        # 3. Preprocess inputs for CatBoost
+        X_test_cb = X_test.copy()
         for col in cat_cols:
-            if col in X_test_cat.columns:
-                X_test_cat[col] = X_test_cat[col].astype(str)
-                
-        # Aggregate predictions
-        lgb_preds = np.zeros(len(df))
+            X_test_cb[col] = X_test_cb[col].astype(str)
+            
+        # Run inference across all 5 folds
+        mlp_preds = np.zeros(len(df))
         xgb_preds = np.zeros(len(df))
         cat_preds = np.zeros(len(df))
         
-        for fold in range(5):
-            lgb_preds += lgb_models[fold].predict(X_test) / 5.0
-            xgb_preds += xgb_models[fold].predict(X_test) / 5.0
-            cat_preds += cat_models[fold].predict(X_test_cat) / 5.0
-            
+        with torch.no_grad():
+            t_num = torch.tensor(X_test_num)
+            t_cat = torch.tensor(X_test_cat)
+            for fold in range(5):
+                mlp_preds += mlp_models[fold](t_num, t_cat).numpy() / 5.0
+                xgb_preds += xgb_models[fold].predict(X_test) / 5.0
+                cat_preds += cat_models[fold].predict(X_test_cb) / 5.0
+                
         # Blend predictions using optimized weights
-        gbdt_preds = weights[0] * lgb_preds + weights[1] * xgb_preds + weights[2] * cat_preds
-        gbdt_preds = np.clip(gbdt_preds, 0, 1)
-        
-        final_preds = gbdt_preds
+        final_preds = weights[0] * mlp_preds + weights[1] * xgb_preds + weights[2] * cat_preds
+        final_preds = np.clip(final_preds, 0, 1)
         
         # Build responses
         response = []
